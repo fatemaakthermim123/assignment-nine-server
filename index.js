@@ -28,6 +28,9 @@ const database = connectedclient.db('wedplan');
 const users = database.collection('user');
 const services = database.collection('services');
 
+// সার্চে ঢোকানো বিশেষ চিহ্নকে সাধারণ অক্ষর বানায়
+const escapeRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 
 app.get('/', (req, res) => {
   res.send('Hello World!')
@@ -43,14 +46,63 @@ app.get('/users', async (req, res) => {
 
 // services related apis
 
-// সব সার্ভিস (?vendorEmail=... দিলে শুধু ওই ভেন্ডরের)
+// ভেন্ডরের নিজের সার্ভিস (?vendorEmail=... দিলে শুধু ওই ভেন্ডরের)
 app.get('/services', async (req, res) => {
   const query = {};
   if (req.query.vendorEmail) {
-    query.vendorEmail = req.query.vendorEmail;
+    query.vendorEmail = String(req.query.vendorEmail);
   }
   const result = await services.find(query).sort({ createdAt: -1 }).toArray();
   res.send(result);
+})
+
+// পাবলিক Browse Services: শুধু approved সার্ভিস, সার্চ ও ফিল্টার সহ
+// ?search=...&category=...&location=...&sort=price-asc|price-desc
+app.get('/browse-services', async (req, res) => {
+  try {
+    const query = { status: 'approved' };
+
+    if (req.query.category) {
+      query.category = String(req.query.category);
+    }
+    if (req.query.location) {
+      query.location = { $regex: escapeRegex(req.query.location), $options: 'i' };
+    }
+    if (req.query.search) {
+      query.serviceName = { $regex: escapeRegex(req.query.search), $options: 'i' };
+    }
+
+    let sortBy = { createdAt: -1 };
+    if (req.query.sort === 'price-asc') sortBy = { price: 1 };
+    if (req.query.sort === 'price-desc') sortBy = { price: -1 };
+
+    const result = await services
+      .aggregate([
+        { $match: query },
+        { $sort: sortBy },
+        // vendorEmail দিয়ে user কালেকশন থেকে ভেন্ডরের নাম ও ছবি আনা
+        {
+          $lookup: {
+            from: 'user',
+            localField: 'vendorEmail',
+            foreignField: 'email',
+            as: 'vendor',
+          },
+        },
+        {
+          $addFields: {
+            vendorName: { $arrayElemAt: ['$vendor.name', 0] },
+            vendorImage: { $arrayElemAt: ['$vendor.image', 0] },
+          },
+        },
+        { $project: { vendor: 0 } },
+      ])
+      .toArray();
+
+    res.send(result);
+  } catch (error) {
+    res.status(500).send({ message: 'Could not load services' });
+  }
 })
 
 // সার্ভিস যোগ
