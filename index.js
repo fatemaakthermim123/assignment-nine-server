@@ -27,7 +27,7 @@ const connectedclient = await connectToMongoDB();
 const database = connectedclient.db('wedplan');
 const users = database.collection('user');
 const services = database.collection('services');
-
+const bookings = database.collection('bookings');
 // সার্চে ঢোকানো বিশেষ চিহ্নকে সাধারণ অক্ষর বানায়
 const escapeRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -178,6 +178,96 @@ app.delete('/services/:id', async (req, res) => {
     res.status(400).send({ message: 'Could not delete service' });
   }
 })
+
+
+
+// bookings related apis
+
+// বুকিং রিকোয়েস্ট জমা (POST)
+app.post('/bookings', async (req, res) => {
+  try {
+    const { serviceId, customerEmail, eventDate, eventLocation, message } = req.body;
+
+    if (!ObjectId.isValid(serviceId)) {
+      return res.status(400).send({ message: 'Invalid service' });
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(eventDate))) {
+      return res.status(400).send({ message: 'Please choose a valid event date' });
+    }
+    if (String(eventDate) < new Date().toISOString().split('T')[0]) {
+      return res.status(400).send({ message: 'Event date cannot be in the past' });
+    }
+    if (!eventLocation || !String(eventLocation).trim()) {
+      return res.status(400).send({ message: 'Event location is required' });
+    }
+
+    // কাস্টমার: ডাটাবেজ থেকে চেনা হয়
+    const customer = await users.findOne({ email: String(customerEmail) });
+    if (!customer) {
+      return res.status(401).send({ message: 'Please sign in first' });
+    }
+    if (customer.isBlocked) {
+      return res.status(403).send({ message: 'Your account is blocked' });
+    }
+    if (customer.role === 'admin') {
+      return res.status(403).send({ message: 'Admins cannot submit booking requests' });
+    }
+
+    // সার্ভিস: শুধু approved সার্ভিস বুক করা যায়
+    const service = await services.findOne({
+      _id: new ObjectId(serviceId),
+      status: 'approved',
+    });
+    if (!service) {
+      return res.status(404).send({ message: 'Service not found or not available' });
+    }
+    if (service.vendorEmail === customer.email) {
+      return res.status(403).send({ message: 'You cannot book your own service' });
+    }
+
+    // একই সার্ভিসে একই তারিখে সক্রিয় রিকোয়েস্ট থাকলে আর নেওয়া হবে না
+    const duplicate = await bookings.findOne({
+      serviceId: service._id,
+      customerEmail: customer.email,
+      eventDate: String(eventDate),
+      status: { $in: ['pending', 'accepted'] },
+    });
+    if (duplicate) {
+      return res.status(409).send({
+        message: 'You already have an active request for this service on that date',
+      });
+    }
+
+    const vendor = await users.findOne({ email: service.vendorEmail });
+
+    const booking = {
+      serviceId: service._id,
+      serviceName: service.serviceName,
+      serviceImage: service.images?.[0] ?? null,
+      vendorId: vendor ? String(vendor._id) : null,
+      vendorEmail: service.vendorEmail,
+      vendorName: vendor?.name ?? null,
+      customerId: String(customer._id),
+      customerEmail: customer.email,
+      customerName: customer.name,
+      eventDate: String(eventDate),
+      eventLocation: String(eventLocation).trim(),
+      message: String(message || '').trim(),
+      status: 'pending',
+      createdAt: new Date(),
+    };
+
+    const result = await bookings.insertOne(booking);
+    res.status(201).send(result);
+  } catch (error) {
+    res.status(500).send({ message: 'Could not send booking request' });
+  }
+})
+
+
+
+
+
 
 
 app.listen(port, () => {
