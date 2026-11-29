@@ -267,7 +267,19 @@ app.post('/bookings', async (req, res) => {
 
 
 
-
+// কাস্টমারের নিজের বুকিংগুলো (GET): ?customerEmail=...
+app.get('/bookings', async (req, res) => {
+  try {
+    if (!req.query.customerEmail) {
+      return res.status(400).send({ message: 'customerEmail is required' });
+    }
+    const query = { customerEmail: String(req.query.customerEmail) };
+    const result = await bookings.find(query).sort({ createdAt: -1 }).toArray();
+    res.send(result);
+  } catch (error) {
+    res.status(500).send({ message: 'Could not load bookings' });
+  }
+})
 
 
 app.listen(port, () => {
