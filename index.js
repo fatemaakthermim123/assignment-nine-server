@@ -31,6 +31,25 @@ const services = database.collection('services');
 // সার্চে ঢোকানো বিশেষ চিহ্নকে সাধারণ অক্ষর বানায়
 const escapeRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+// সার্ভিসের সাথে ভেন্ডরের নাম ও ছবি জুড়ে দেওয়ার ধাপ (Browse ও Details দুই জায়গায় লাগে)
+const vendorStages = [
+  {
+    $lookup: {
+      from: 'user',
+      localField: 'vendorEmail',
+      foreignField: 'email',
+      as: 'vendor',
+    },
+  },
+  {
+    $addFields: {
+      vendorName: { $arrayElemAt: ['$vendor.name', 0] },
+      vendorImage: { $arrayElemAt: ['$vendor.image', 0] },
+    },
+  },
+  { $project: { vendor: 0 } },
+];
+
 
 app.get('/', (req, res) => {
   res.send('Hello World!')
@@ -69,7 +88,11 @@ app.get('/browse-services', async (req, res) => {
       query.location = { $regex: escapeRegex(req.query.location), $options: 'i' };
     }
     if (req.query.search) {
-      query.serviceName = { $regex: escapeRegex(req.query.search), $options: 'i' };
+      const text = escapeRegex(req.query.search);
+      query.$or = [
+        { serviceName: { $regex: text, $options: 'i' } },
+        { category: { $regex: text, $options: 'i' } },
+      ];
     }
 
     let sortBy = { createdAt: -1 };
@@ -77,31 +100,35 @@ app.get('/browse-services', async (req, res) => {
     if (req.query.sort === 'price-desc') sortBy = { price: -1 };
 
     const result = await services
-      .aggregate([
-        { $match: query },
-        { $sort: sortBy },
-        // vendorEmail দিয়ে user কালেকশন থেকে ভেন্ডরের নাম ও ছবি আনা
-        {
-          $lookup: {
-            from: 'user',
-            localField: 'vendorEmail',
-            foreignField: 'email',
-            as: 'vendor',
-          },
-        },
-        {
-          $addFields: {
-            vendorName: { $arrayElemAt: ['$vendor.name', 0] },
-            vendorImage: { $arrayElemAt: ['$vendor.image', 0] },
-          },
-        },
-        { $project: { vendor: 0 } },
-      ])
+      .aggregate([{ $match: query }, { $sort: sortBy }, ...vendorStages])
       .toArray();
 
     res.send(result);
   } catch (error) {
     res.status(500).send({ message: 'Could not load services' });
+  }
+})
+
+// পাবলিক Service Details: একটা approved সার্ভিস, ভেন্ডরের তথ্য সহ
+app.get('/browse-services/:id', async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(404).send({ message: 'Service not found' });
+    }
+
+    const result = await services
+      .aggregate([
+        { $match: { _id: new ObjectId(req.params.id), status: 'approved' } },
+        ...vendorStages,
+      ])
+      .toArray();
+
+    if (result.length === 0) {
+      return res.status(404).send({ message: 'Service not found' });
+    }
+    res.send(result[0]);
+  } catch (error) {
+    res.status(500).send({ message: 'Could not load service' });
   }
 })
 
