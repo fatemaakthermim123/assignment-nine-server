@@ -293,6 +293,18 @@ app.post('/payments/checkout-verify', async (req, res) => {
             return res.status(400).send({ message: 'Payment not completed' })
         }
 
+const transaction = {
+    vendorId: session.metadata.vendorId,
+    plan: 'premium',
+    amount: session.amount_total / 100,
+    currency: session.currency,
+    stripeSessionId: session.id,
+    stripeSubscriptionId: session.subscription || null,
+    status: 'paid',
+    createdAt: new Date(),
+}
+      await transactionsCollection.insertOne(transaction)
+
         res.send({ success: true })
     } catch (error) {
         res.status(500).send({ message: error.message })
