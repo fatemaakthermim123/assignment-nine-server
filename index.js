@@ -2,11 +2,11 @@ import express from 'express'
 import cors from 'cors';
 import { MongoClient, ObjectId } from 'mongodb';
 import 'dotenv/config'
-
+import Stripe from 'stripe'
 
 const app = express()
 const port = process.env.PORT || 5000;
-
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY)
 
 app.use(express.json());
 app.use(cors());
@@ -28,6 +28,7 @@ const database = connectedclient.db('wedplan');
 const users = database.collection('user');
 const services = database.collection('services');
 const bookings = database.collection('bookings');
+const transactionsCollection = database.collection('transactions');
 // সার্চে ঢোকানো বিশেষ চিহ্নকে সাধারণ অক্ষর বানায়
 const escapeRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
