@@ -283,6 +283,22 @@ app.get('/bookings', async (req, res) => {
 })
 
 
+
+app.post('/payments/checkout-verify', async (req, res) => {
+    try {
+        const { sessionId } = req.body
+        const session = await stripe.checkout.sessions.retrieve(sessionId)
+
+        if (session.payment_status !== 'paid') {
+            return res.status(400).send({ message: 'Payment not completed' })
+        }
+
+        res.send({ success: true })
+    } catch (error) {
+        res.status(500).send({ message: error.message })
+    }
+})
+
 app.listen(port, () => {
   console.log(`Example app listening on port ${port}`)
 })
