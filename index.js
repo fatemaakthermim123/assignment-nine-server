@@ -303,6 +303,11 @@ const transaction = {
     status: 'paid',
     createdAt: new Date(),
 }
+
+    const exists = await transactionsCollection.findOne({ stripeSessionId: sessionId })
+if (exists) {
+    return res.send({ success: true, message: 'Already saved' })
+}
       await transactionsCollection.insertOne(transaction)
 
         res.send({ success: true })
