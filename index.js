@@ -137,6 +137,31 @@ app.get('/browse-services/:id', async (req, res) => {
 app.post('/services', async (req, res) => {
   try {
     const { serviceName, category, description, price, location, images, vendorEmail } = req.body;
+
+    // ভেন্ডর: ডাটাবেজ থেকে চেনা হয়
+    const vendor = await users.findOne({ email: String(vendorEmail) });
+    if (!vendor) {
+      return res.status(401).send({ message: 'Please sign in first' });
+    }
+
+    // ফ্রি ভেন্ডর সর্বোচ্চ ৩টা সক্রিয় সার্ভিস রাখতে পারবে, premium হলে সীমা নেই
+    const paid = await transactionsCollection.findOne({
+      vendorId: String(vendor._id),
+      status: 'paid',
+    });
+
+    if (!paid) {
+      const count = await services.countDocuments({
+        vendorEmail: String(vendorEmail),
+        status: { $in: ['pending', 'approved'] },
+      });
+      if (count >= 3) {
+        return res.status(403).send({
+          message: 'Free plan allows maximum 3 services. Upgrade to Premium to add more.',
+        });
+      }
+    }
+
     const service = {
       serviceName,
       category,
@@ -207,7 +232,7 @@ app.post('/bookings', async (req, res) => {
     if (!customer) {
       return res.status(401).send({ message: 'Please sign in first' });
     }
-    if (customer.isBlocked) {
+    if (customer.banned)  {
       return res.status(403).send({ message: 'Your account is blocked' });
     }
     if (customer.role === 'admin') {
@@ -268,13 +293,28 @@ app.post('/bookings', async (req, res) => {
 
 
 
-// কাস্টমারের নিজের বুকিংগুলো (GET): ?customerEmail=...
+
 app.get('/bookings', async (req, res) => {
   try {
-    if (!req.query.customerEmail) {
-      return res.status(400).send({ message: 'customerEmail is required' });
+    const query = {};
+
+    if (req.query.customerEmail) {
+      query.customerEmail = String(req.query.customerEmail);
     }
-    const query = { customerEmail: String(req.query.customerEmail) };
+    if (req.query.vendorEmail) {
+      query.vendorEmail = String(req.query.vendorEmail);
+    }
+    if (req.query.serviceId) {
+      if (!ObjectId.isValid(req.query.serviceId)) {
+        return res.status(400).send({ message: 'Invalid service' });
+      }
+      query.serviceId = new ObjectId(req.query.serviceId);
+    }
+
+    if (Object.keys(query).length === 0) {
+      return res.status(400).send({ message: 'customerEmail, vendorEmail or serviceId is required' });
+    }
+
     const result = await bookings.find(query).sort({ createdAt: -1 }).toArray();
     res.send(result);
   } catch (error) {
@@ -282,39 +322,120 @@ app.get('/bookings', async (req, res) => {
   }
 })
 
+// ভেন্ডর বুকিং রিকোয়েস্ট accept বা reject করবে
+app.patch('/bookings/:id', async (req, res) => {
+  try {
+    const { status, vendorEmail } = req.body;
 
-
-app.post('/payments/checkout-verify', async (req, res) => {
-    try {
-        const { sessionId } = req.body
-        const session = await stripe.checkout.sessions.retrieve(sessionId)
-
-        if (session.payment_status !== 'paid') {
-            return res.status(400).send({ message: 'Payment not completed' })
-        }
-
-const transaction = {
-    vendorId: session.metadata.vendorId,
-    plan: 'premium',
-    amount: session.amount_total / 100,
-    currency: session.currency,
-    stripeSessionId: session.id,
-    stripeSubscriptionId: session.subscription || null,
-    status: 'paid',
-    createdAt: new Date(),
-}
-
-    const exists = await transactionsCollection.findOne({ stripeSessionId: sessionId })
-if (exists) {
-    return res.send({ success: true, message: 'Already saved' })
-}
-      await transactionsCollection.insertOne(transaction)
-
-        res.send({ success: true })
-    } catch (error) {
-        res.status(500).send({ message: error.message })
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).send({ message: 'Invalid booking' });
     }
+    if (!['accepted', 'rejected'].includes(status)) {
+      return res.status(400).send({ message: 'Status must be accepted or rejected' });
+    }
+
+    // শুধু ওই ভেন্ডরের নিজের, আর এখনো pending থাকা রিকোয়েস্টই বদলানো যাবে
+    const query = {
+      _id: new ObjectId(req.params.id),
+      vendorEmail: String(vendorEmail),
+      status: 'pending',
+    };
+    const result = await bookings.updateOne(query, { $set: { status } });
+
+    if (result.matchedCount === 0) {
+      return res.status(404).send({ message: 'Pending booking not found for this vendor' });
+    }
+    res.send(result);
+  } catch (error) {
+    res.status(500).send({ message: 'Could not update booking' });
+  }
 })
+
+// payments related apis
+
+// Stripe পেমেন্ট যাচাই করে transaction সেভ করা
+app.post('/payments/checkout-verify', async (req, res) => {
+  try {
+    const { sessionId } = req.body
+
+    if (!sessionId) {
+      return res.status(400).send({ message: 'sessionId is required' })
+    }
+
+    const session = await stripe.checkout.sessions.retrieve(sessionId)
+
+    if (session.payment_status !== 'paid') {
+      return res.status(400).send({ message: 'Payment not completed' })
+    }
+
+    if (!session.metadata?.vendorId) {
+      return res.status(400).send({ message: 'vendorId missing in session' })
+    }
+
+    // একই সেশন দুইবার সেভ হবে না (সাকসেস পেজ রিফ্রেশ করলেও)
+    const exists = await transactionsCollection.findOne({ stripeSessionId: sessionId })
+    if (exists) {
+      return res.send({ success: true, message: 'Already saved' })
+    }
+
+    const transaction = {
+      vendorId: session.metadata.vendorId,
+      plan: 'premium',
+      amount: session.amount_total / 100,
+      currency: session.currency,
+      stripeSessionId: session.id,
+      stripeSubscriptionId: session.subscription || null,
+      status: 'paid',
+      createdAt: new Date(),
+    }
+
+    await transactionsCollection.insertOne(transaction)
+
+    res.send({ success: true })
+  } catch (error) {
+    res.status(500).send({ message: error.message })
+  }
+})
+
+
+// ভেন্ডরের বর্তমান প্ল্যান: paid transaction থাকলে premium, নইলে free
+app.get('/vendors/:id/plan', async (req, res) => {
+  try {
+    const paid = await transactionsCollection.findOne({
+      vendorId: req.params.id,
+      status: 'paid',
+    })
+    res.send({ plan: paid ? 'premium' : 'free' })
+  } catch (error) {
+    res.status(500).send({ message: 'Could not load plan' })
+  }
+})
+
+
+// অ্যাডমিনের জন্য সব transaction (নতুনগুলো আগে)
+app.get('/transactions', async (req, res) => {
+  try {
+    const result = await transactionsCollection.find().sort({ createdAt: -1 }).toArray()
+    res.send(result)
+  } catch (error) {
+    res.status(500).send({ message: 'Could not load transactions' })
+  }
+})
+
+
+// একজন ভেন্ডরের নিজের transaction
+app.get('/transactions/vendor/:id', async (req, res) => {
+  try {
+    const result = await transactionsCollection
+      .find({ vendorId: req.params.id })
+      .sort({ createdAt: -1 })
+      .toArray()
+    res.send(result)
+  } catch (error) {
+    res.status(500).send({ message: 'Could not load transactions' })
+  }
+})
+
 
 app.listen(port, () => {
   console.log(`Example app listening on port ${port}`)
