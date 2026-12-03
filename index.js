@@ -3,6 +3,7 @@ import cors from 'cors';
 import { MongoClient, ObjectId } from 'mongodb';
 import 'dotenv/config'
 import Stripe from 'stripe'
+import { createRemoteJWKSet, jwtVerify } from 'jose'
 
 const app = express()
 const port = process.env.PORT || 5000;
@@ -52,12 +53,98 @@ const vendorStages = [
 ];
 
 
+// ---------- middleware ----------
+
+// Better Auth-এর পাবলিক চাবি, যা দিয়ে টোকেনের সাইন যাচাই হয়
+const JWKS = createRemoteJWKSet(
+  new URL(`${process.env.CLIENT_URL}/api/auth/jwks`),
+);
+
+// JWT যাচাই: সাইন ঠিক থাকলে টোকেন থেকে শুধু id নিয়ে ডাটাবেজ থেকে ইউজার আনা হয়
+const verifyToken = async (req, res, next) => {
+  try {
+    const authHeader = req.headers.authorization;
+    const token = authHeader?.split(' ')[1];
+
+    if (!token || token === 'undefined') {
+      return res.status(401).send({ message: 'Unauthorized' });
+    }
+
+    const { payload } = await jwtVerify(token, JWKS);
+
+    const userId = payload.sub ?? payload.id;
+    if (!userId || !ObjectId.isValid(userId)) {
+      return res.status(401).send({ message: 'Unauthorized' });
+    }
+
+    // role আর banned টোকেন থেকে নয়, ডাটাবেজ থেকে নেওয়া হয়
+    const user = await users.findOne({ _id: new ObjectId(userId) });
+    if (!user) {
+      return res.status(401).send({ message: 'Unauthorized' });
+    }
+
+    // ব্লক করা ইউজার কোনো প্রাইভেট API ব্যবহার করতে পারবে না
+    if (user.banned) {
+      return res.status(403).send({ message: 'Your account is blocked' });
+    }
+
+    req.user = user;
+    next();
+  } catch (error) {
+    console.error('JWT verify failed:', error.message);
+    res.status(401).send({ message: 'Unauthorized' });
+  }
+}
+
+// নিচের তিনটা সবসময় verifyToken-এর পরে বসাতে হবে
+const verifyAdmin = (req, res, next) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).send({ message: 'Forbidden' });
+  }
+  next();
+}
+
+const verifyVendor = (req, res, next) => {
+  if (req.user.role !== 'vendor') {
+    return res.status(403).send({ message: 'Forbidden' });
+  }
+  next();
+}
+
+const verifyCustomer = (req, res, next) => {
+  // role না থাকলে customer ধরা হয়
+  const role = req.user.role || 'customer';
+  if (role !== 'customer') {
+    return res.status(403).send({ message: 'Forbidden' });
+  }
+  next();
+}
+
+// সার্ভিসের ডাটা সার্ভারে যাচাই: ঠিক থাকলে null, ভুল থাকলে মেসেজ
+const getServiceError = (data, needImages) => {
+  const { serviceName, category, description, price, location, images } = data;
+
+  if (!serviceName || !String(serviceName).trim()) return 'Service name is required';
+  if (!category || !String(category).trim()) return 'Category is required';
+  if (!description || !String(description).trim()) return 'Description is required';
+  if (!location || !String(location).trim()) return 'Location is required';
+  if (!Number.isFinite(Number(price)) || Number(price) <= 0) {
+    return 'Price must be a number greater than 0';
+  }
+  if (needImages && (!Array.isArray(images) || images.length === 0)) {
+    return 'At least one image is required';
+  }
+  return null;
+}
+
+
 app.get('/', (req, res) => {
   res.send('Hello World!')
 })
 
 
-app.get('/users', async (req, res) => {
+// users related apis: শুধু অ্যাডমিন
+app.get('/users', verifyToken, verifyAdmin, async (req, res) => {
   const cursor = users.find({});
   const result = await cursor.toArray();
   res.send(result)
@@ -66,16 +153,72 @@ app.get('/users', async (req, res) => {
 
 // services related apis
 
-// ভেন্ডরের নিজের সার্ভিস (?vendorEmail=... দিলে শুধু ওই ভেন্ডরের)
-app.get('/services', async (req, res) => {
-  const query = {};
-  if (req.query.vendorEmail) {
-    query.vendorEmail = String(req.query.vendorEmail);
+// ভেন্ডরের নিজের সার্ভিস: ইমেইল টোকেন থেকে নেওয়া হয়, কোয়েরি থেকে নয়
+app.get('/services', verifyToken, verifyVendor, async (req, res) => {
+  try {
+    const query = { vendorEmail: req.user.email };
+    const result = await services.find(query).sort({ createdAt: -1 }).toArray();
+    res.send(result);
+  } catch (error) {
+    res.status(500).send({ message: 'Could not load services' });
   }
-  const result = await services.find(query).sort({ createdAt: -1 }).toArray();
-  res.send(result);
 })
 
+
+// অ্যাডমিনের জন্য সব ভেন্ডরের সব সার্ভিস
+app.get('/admin/services', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const result = await services.find({}).sort({ createdAt: -1 }).toArray();
+    res.send(result);
+  } catch (error) {
+    res.status(500).send({ message: 'Could not load services' });
+  }
+})
+
+
+// অ্যাডমিন সার্ভিস approve বা reject করবে (published সার্ভিসও বদলানো যাবে)
+app.patch('/admin/services/:id/status', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const { status } = req.body;
+
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).send({ message: 'Invalid service' });
+    }
+    if (!['approved', 'rejected'].includes(status)) {
+      return res.status(400).send({ message: 'Status must be approved or rejected' });
+    }
+
+    const result = await services.updateOne(
+      { _id: new ObjectId(req.params.id) },
+      { $set: { status } },
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).send({ message: 'Service not found' });
+    }
+    res.send(result);
+  } catch (error) {
+    res.status(500).send({ message: 'Could not update service status' });
+  }
+})
+
+// অ্যাডমিন যেকোনো সার্ভিস ডিলিট করতে পারবে
+app.delete('/admin/services/:id', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).send({ message: 'Invalid service' });
+    }
+
+    const result = await services.deleteOne({ _id: new ObjectId(req.params.id) });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).send({ message: 'Service not found' });
+    }
+    res.send(result);
+  } catch (error) {
+    res.status(500).send({ message: 'Could not delete service' });
+  }
+})
 // পাবলিক Browse Services: শুধু approved সার্ভিস, সার্চ ও ফিল্টার সহ
 // ?search=...&category=...&location=...&sort=price-asc|price-desc
 app.get('/browse-services', async (req, res) => {
@@ -110,8 +253,8 @@ app.get('/browse-services', async (req, res) => {
   }
 })
 
-// পাবলিক Service Details: একটা approved সার্ভিস, ভেন্ডরের তথ্য সহ
-app.get('/browse-services/:id', async (req, res) => {
+// Service Details প্রাইভেট: লগইন করা যে কেউ দেখতে পারবে
+app.get('/browse-services/:id', verifyToken, async (req, res) => {
   try {
     if (!ObjectId.isValid(req.params.id)) {
       return res.status(404).send({ message: 'Service not found' });
@@ -133,43 +276,43 @@ app.get('/browse-services/:id', async (req, res) => {
   }
 })
 
-// সার্ভিস যোগ
-app.post('/services', async (req, res) => {
+// সার্ভিস যোগ: শুধু ভেন্ডর
+app.post('/services', verifyToken, verifyVendor, async (req, res) => {
   try {
-    const { serviceName, category, description, price, location, images, vendorEmail } = req.body;
+    const { serviceName, category, description, price, location, images } = req.body;
 
-    // ভেন্ডর: ডাটাবেজ থেকে চেনা হয়
-    const vendor = await users.findOne({ email: String(vendorEmail) });
-    if (!vendor) {
-      return res.status(401).send({ message: 'Please sign in first' });
+    const errorMessage = getServiceError(req.body, true);
+    if (errorMessage) {
+      return res.status(400).send({ message: errorMessage });
     }
 
     // ফ্রি ভেন্ডর সর্বোচ্চ ৩টা সক্রিয় সার্ভিস রাখতে পারবে, premium হলে সীমা নেই
     const paid = await transactionsCollection.findOne({
-      vendorId: String(vendor._id),
+      vendorId: String(req.user._id),
       status: 'paid',
     });
 
     if (!paid) {
       const count = await services.countDocuments({
-        vendorEmail: String(vendorEmail),
+        vendorEmail: req.user.email,
         status: { $in: ['pending', 'approved'] },
       });
       if (count >= 3) {
-        return res.status(403).send({
+        // 402 (Payment Required), যাতে /unauthorized-এর সাথে না মেশে
+        return res.status(402).send({
           message: 'Free plan allows maximum 3 services. Upgrade to Premium to add more.',
         });
       }
     }
 
     const service = {
-      serviceName,
-      category,
-      description,
+      serviceName: String(serviceName).trim(),
+      category: String(category).trim(),
+      description: String(description).trim(),
       price: Number(price),
-      location,
-      images,
-      vendorEmail,
+      location: String(location).trim(),
+      images: images.map(String),
+      vendorEmail: req.user.email,
       status: 'pending',
       createdAt: new Date(),
     };
@@ -180,13 +323,37 @@ app.post('/services', async (req, res) => {
   }
 })
 
-// সার্ভিস এডিট
-app.patch('/services/:id', async (req, res) => {
+// সার্ভিস এডিট: শুধু ওই সার্ভিসের মালিক ভেন্ডর
+app.patch('/services/:id', verifyToken, verifyVendor, async (req, res) => {
   try {
-    const { serviceName, category, description, price, location } = req.body;
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).send({ message: 'Invalid service' });
+    }
+
+    const errorMessage = getServiceError(req.body, false);
+    if (errorMessage) {
+      return res.status(400).send({ message: errorMessage });
+    }
+
     const query = { _id: new ObjectId(req.params.id) };
+    const service = await services.findOne(query);
+    if (!service) {
+      return res.status(404).send({ message: 'Service not found' });
+    }
+    // মালিকানা যাচাই
+    if (service.vendorEmail !== req.user.email) {
+      return res.status(403).send({ message: 'You can only edit your own services' });
+    }
+
+    const { serviceName, category, description, price, location } = req.body;
     const result = await services.updateOne(query, {
-      $set: { serviceName, category, description, price: Number(price), location },
+      $set: {
+        serviceName: String(serviceName).trim(),
+        category: String(category).trim(),
+        description: String(description).trim(),
+        price: Number(price),
+        location: String(location).trim(),
+      },
     });
     res.send(result);
   } catch (error) {
@@ -194,10 +361,23 @@ app.patch('/services/:id', async (req, res) => {
   }
 })
 
-// সার্ভিস ডিলিট
-app.delete('/services/:id', async (req, res) => {
+// সার্ভিস ডিলিট: শুধু ওই সার্ভিসের মালিক ভেন্ডর
+app.delete('/services/:id', verifyToken, verifyVendor, async (req, res) => {
   try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).send({ message: 'Invalid service' });
+    }
+
     const query = { _id: new ObjectId(req.params.id) };
+    const service = await services.findOne(query);
+    if (!service) {
+      return res.status(404).send({ message: 'Service not found' });
+    }
+    // মালিকানা যাচাই
+    if (service.vendorEmail !== req.user.email) {
+      return res.status(403).send({ message: 'You can only delete your own services' });
+    }
+
     const result = await services.deleteOne(query);
     res.send(result);
   } catch (error) {
@@ -209,10 +389,11 @@ app.delete('/services/:id', async (req, res) => {
 
 // bookings related apis
 
-// বুকিং রিকোয়েস্ট জমা (POST)
-app.post('/bookings', async (req, res) => {
+// বুকিং রিকোয়েস্ট জমা: শুধু কাস্টমার, কাস্টমার চেনা হয় টোকেন থেকে
+app.post('/bookings', verifyToken, verifyCustomer, async (req, res) => {
   try {
-    const { serviceId, customerEmail, eventDate, eventLocation, message } = req.body;
+    const { serviceId, eventDate, eventLocation, message } = req.body;
+    const customer = req.user;
 
     if (!ObjectId.isValid(serviceId)) {
       return res.status(400).send({ message: 'Invalid service' });
@@ -227,18 +408,6 @@ app.post('/bookings', async (req, res) => {
       return res.status(400).send({ message: 'Event location is required' });
     }
 
-    // কাস্টমার: ডাটাবেজ থেকে চেনা হয়
-    const customer = await users.findOne({ email: String(customerEmail) });
-    if (!customer) {
-      return res.status(401).send({ message: 'Please sign in first' });
-    }
-    if (customer.banned)  {
-      return res.status(403).send({ message: 'Your account is blocked' });
-    }
-    if (customer.role === 'admin') {
-      return res.status(403).send({ message: 'Admins cannot submit booking requests' });
-    }
-
     // সার্ভিস: শুধু approved সার্ভিস বুক করা যায়
     const service = await services.findOne({
       _id: new ObjectId(serviceId),
@@ -246,9 +415,6 @@ app.post('/bookings', async (req, res) => {
     });
     if (!service) {
       return res.status(404).send({ message: 'Service not found or not available' });
-    }
-    if (service.vendorEmail === customer.email) {
-      return res.status(403).send({ message: 'You cannot book your own service' });
     }
 
     // একই সার্ভিসে একই তারিখে সক্রিয় রিকোয়েস্ট থাকলে আর নেওয়া হবে না
@@ -290,29 +456,21 @@ app.post('/bookings', async (req, res) => {
   }
 })
 
-
-
-
-
-app.get('/bookings', async (req, res) => {
+// বুকিং তালিকা: কাস্টমার শুধু নিজেরটা, ভেন্ডর শুধু নিজের সার্ভিসেরটা
+// ইমেইল টোকেন থেকে আসে, ?serviceId=... দিয়ে একটা সার্ভিসের বুকিং আলাদা করা যায়
+app.get('/bookings', verifyToken, async (req, res) => {
   try {
+    const role = req.user.role || 'customer';
     const query = {};
 
-    if (req.query.customerEmail) {
-      query.customerEmail = String(req.query.customerEmail);
-    }
-    if (req.query.vendorEmail) {
-      query.vendorEmail = String(req.query.vendorEmail);
-    }
+    if (role === 'customer') query.customerEmail = req.user.email;
+    if (role === 'vendor') query.vendorEmail = req.user.email;
+
     if (req.query.serviceId) {
       if (!ObjectId.isValid(req.query.serviceId)) {
         return res.status(400).send({ message: 'Invalid service' });
       }
       query.serviceId = new ObjectId(req.query.serviceId);
-    }
-
-    if (Object.keys(query).length === 0) {
-      return res.status(400).send({ message: 'customerEmail, vendorEmail or serviceId is required' });
     }
 
     const result = await bookings.find(query).sort({ createdAt: -1 }).toArray();
@@ -322,10 +480,11 @@ app.get('/bookings', async (req, res) => {
   }
 })
 
-// ভেন্ডর বুকিং রিকোয়েস্ট accept বা reject করবে
-app.patch('/bookings/:id', async (req, res) => {
+// ভেন্ডর বুকিং রিকোয়েস্ট accept বা reject করবে (শুধু নিজের সার্ভিসের)
+// ভেন্ডর বুকিং রিকোয়েস্ট accept বা reject করবে (শুধু নিজের সার্ভিসের, শুধু pending)
+app.patch('/bookings/:id', verifyToken, verifyVendor, async (req, res) => {
   try {
-    const { status, vendorEmail } = req.body;
+    const { status } = req.body;
 
     if (!ObjectId.isValid(req.params.id)) {
       return res.status(400).send({ message: 'Invalid booking' });
@@ -334,27 +493,40 @@ app.patch('/bookings/:id', async (req, res) => {
       return res.status(400).send({ message: 'Status must be accepted or rejected' });
     }
 
-    // শুধু ওই ভেন্ডরের নিজের, আর এখনো pending থাকা রিকোয়েস্টই বদলানো যাবে
-    const query = {
-      _id: new ObjectId(req.params.id),
-      vendorEmail: String(vendorEmail),
-      status: 'pending',
-    };
-    const result = await bookings.updateOne(query, { $set: { status } });
+    const query = { _id: new ObjectId(req.params.id) };
+    const booking = await bookings.findOne(query);
 
-    if (result.matchedCount === 0) {
-      return res.status(404).send({ message: 'Pending booking not found for this vendor' });
+    if (!booking) {
+      return res.status(404).send({ message: 'Booking not found' });
     }
+    // অন্য ভেন্ডরের রিকোয়েস্ট বদলানো যাবে না
+    if (booking.vendorEmail !== req.user.email) {
+      return res.status(403).send({
+        message: 'You can only manage booking requests for your own services',
+      });
+    }
+    // একবার accepted বা rejected হলে আর প্রসেস করা যাবে না
+    if (booking.status !== 'pending') {
+      return res.status(409).send({ message: 'This request has already been processed' });
+    }
+
+    // আপডেটের ভিতরেও pending দেখা হয়, যাতে একসাথে দুইবার চাপলেও একবারই কাজ হয়
+    const result = await bookings.updateOne(
+      { _id: booking._id, status: 'pending' },
+      { $set: { status } },
+    );
+    if (result.matchedCount === 0) {
+      return res.status(409).send({ message: 'This request has already been processed' });
+    }
+
     res.send(result);
   } catch (error) {
     res.status(500).send({ message: 'Could not update booking' });
   }
 })
 
-// payments related apis
-
-// Stripe পেমেন্ট যাচাই করে transaction সেভ করা
-app.post('/payments/checkout-verify', async (req, res) => {
+// Stripe পেমেন্ট যাচাই করে transaction সেভ করা: শুধু ভেন্ডর
+app.post('/payments/checkout-verify', verifyToken, verifyVendor, async (req, res) => {
   try {
     const { sessionId } = req.body
 
@@ -368,8 +540,9 @@ app.post('/payments/checkout-verify', async (req, res) => {
       return res.status(400).send({ message: 'Payment not completed' })
     }
 
-    if (!session.metadata?.vendorId) {
-      return res.status(400).send({ message: 'vendorId missing in session' })
+    // এই পেমেন্ট যে ভেন্ডর করেছে, সেই ভেন্ডরই এখন লগইন করা কি না
+    if (session.metadata?.vendorId !== String(req.user._id)) {
+      return res.status(403).send({ message: 'This payment does not belong to you' })
     }
 
     // একই সেশন দুইবার সেভ হবে না (সাকসেস পেজ রিফ্রেশ করলেও)
@@ -398,9 +571,13 @@ app.post('/payments/checkout-verify', async (req, res) => {
 })
 
 
-// ভেন্ডরের বর্তমান প্ল্যান: paid transaction থাকলে premium, নইলে free
-app.get('/vendors/:id/plan', async (req, res) => {
+// ভেন্ডরের বর্তমান প্ল্যান: নিজেরটা বা অ্যাডমিন দেখতে পারবে
+app.get('/vendors/:id/plan', verifyToken, async (req, res) => {
   try {
+    if (req.params.id !== String(req.user._id) && req.user.role !== 'admin') {
+      return res.status(403).send({ message: 'Forbidden' })
+    }
+
     const paid = await transactionsCollection.findOne({
       vendorId: req.params.id,
       status: 'paid',
@@ -413,7 +590,7 @@ app.get('/vendors/:id/plan', async (req, res) => {
 
 
 // অ্যাডমিনের জন্য সব transaction (নতুনগুলো আগে)
-app.get('/transactions', async (req, res) => {
+app.get('/transactions', verifyToken, verifyAdmin, async (req, res) => {
   try {
     const result = await transactionsCollection.find().sort({ createdAt: -1 }).toArray()
     res.send(result)
@@ -423,9 +600,13 @@ app.get('/transactions', async (req, res) => {
 })
 
 
-// একজন ভেন্ডরের নিজের transaction
-app.get('/transactions/vendor/:id', async (req, res) => {
+// একজন ভেন্ডরের নিজের transaction: নিজেরটা বা অ্যাডমিন
+app.get('/transactions/vendor/:id', verifyToken, async (req, res) => {
   try {
+    if (req.params.id !== String(req.user._id) && req.user.role !== 'admin') {
+      return res.status(403).send({ message: 'Forbidden' })
+    }
+
     const result = await transactionsCollection
       .find({ vendorId: req.params.id })
       .sort({ createdAt: -1 })
