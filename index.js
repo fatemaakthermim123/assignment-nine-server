@@ -9,8 +9,64 @@ const app = express()
 const port = process.env.PORT || 5000;
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY)
 
-app.use(express.json());
 app.use(cors());
+
+// Stripe webhook: এই রুট অবশ্যই express.json()-এর আগে থাকতে হবে, কারণ সাইন যাচাইয়ের জন্য raw body লাগে
+app.post('/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+  const signature = req.headers['stripe-signature'];
+
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(
+      req.body,
+      signature,
+      process.env.STRIPE_WEBHOOK_SECRET,
+    );
+  } catch (error) {
+    console.error('Webhook signature verification failed:', error.message);
+    return res.status(400).send(`Webhook Error: ${error.message}`);
+  }
+
+  try {
+    if (event.type === 'checkout.session.completed') {
+      const session = event.data.object;
+
+      if (session.payment_status === 'paid' && session.metadata?.vendorId) {
+        // একই ইভেন্ট দুইবার এলে দ্বিতীয়বার কিছু হবে না
+        const exists = await transactionsCollection.findOne({ stripeSessionId: session.id });
+
+        if (!exists) {
+          await transactionsCollection.insertOne({
+            vendorId: session.metadata.vendorId,
+            plan: 'premium',
+            amount: session.amount_total / 100,
+            currency: session.currency,
+            stripeSessionId: session.id,
+            stripeSubscriptionId: session.subscription || null,
+            status: 'paid',
+            createdAt: new Date(),
+          });
+
+          // Premium ৩০ দিনের জন্য
+          const expiresAt = new Date();
+          expiresAt.setDate(expiresAt.getDate() + 30);
+
+          await users.updateOne(
+            { _id: new ObjectId(session.metadata.vendorId) },
+            { $set: { subscriptionPlan: 'premium', subscriptionExpiresAt: expiresAt } },
+          );
+        }
+      }
+    }
+
+    res.send({ received: true });
+  } catch (error) {
+    console.error('Webhook handling failed:', error.message);
+    res.status(500).send({ message: 'Webhook handling failed' });
+  }
+})
+
+app.use(express.json());
 
 
 const client = new MongoClient(`mongodb://${process.env.DB_USER}:${process.env.DB_PASSWORD}@ac-5kw2r72-shard-00-00.jcqlfsz.mongodb.net:27017,ac-5kw2r72-shard-00-01.jcqlfsz.mongodb.net:27017,ac-5kw2r72-shard-00-02.jcqlfsz.mongodb.net:27017/?ssl=true&replicaSet=atlas-rkhmko-shard-0&authSource=admin`);
@@ -51,6 +107,12 @@ const vendorStages = [
   },
   { $project: { vendor: 0 } },
 ];
+
+// ভেন্ডরের Premium এখনো চালু আছে কি না: প্ল্যান premium আর মেয়াদ শেষ হয়নি
+const isPremiumActive = (user) =>
+  user.subscriptionPlan === 'premium' &&
+  Boolean(user.subscriptionExpiresAt) &&
+  new Date(user.subscriptionExpiresAt) > new Date();
 
 
 // ---------- middleware ----------
@@ -164,7 +226,6 @@ app.get('/services', verifyToken, verifyVendor, async (req, res) => {
   }
 })
 
-
 // অ্যাডমিনের জন্য সব ভেন্ডরের সব সার্ভিস
 app.get('/admin/services', verifyToken, verifyAdmin, async (req, res) => {
   try {
@@ -174,7 +235,6 @@ app.get('/admin/services', verifyToken, verifyAdmin, async (req, res) => {
     res.status(500).send({ message: 'Could not load services' });
   }
 })
-
 
 // অ্যাডমিন সার্ভিস approve বা reject করবে (published সার্ভিসও বদলানো যাবে)
 app.patch('/admin/services/:id/status', verifyToken, verifyAdmin, async (req, res) => {
@@ -219,6 +279,7 @@ app.delete('/admin/services/:id', verifyToken, verifyAdmin, async (req, res) => 
     res.status(500).send({ message: 'Could not delete service' });
   }
 })
+
 // পাবলিক Browse Services: শুধু approved সার্ভিস, সার্চ ও ফিল্টার সহ
 // ?search=...&category=...&location=...&sort=price-asc|price-desc
 app.get('/browse-services', async (req, res) => {
@@ -286,13 +347,8 @@ app.post('/services', verifyToken, verifyVendor, async (req, res) => {
       return res.status(400).send({ message: errorMessage });
     }
 
-    // ফ্রি ভেন্ডর সর্বোচ্চ ৩টা সক্রিয় সার্ভিস রাখতে পারবে, premium হলে সীমা নেই
-    const paid = await transactionsCollection.findOne({
-      vendorId: String(req.user._id),
-      status: 'paid',
-    });
-
-    if (!paid) {
+    // ফ্রি ভেন্ডর সর্বোচ্চ ৩টা সক্রিয় সার্ভিস রাখতে পারবে, premium চালু থাকলে সীমা নেই
+    if (!isPremiumActive(req.user)) {
       const count = await services.countDocuments({
         vendorEmail: req.user.email,
         status: { $in: ['pending', 'approved'] },
@@ -480,7 +536,6 @@ app.get('/bookings', verifyToken, async (req, res) => {
   }
 })
 
-// ভেন্ডর বুকিং রিকোয়েস্ট accept বা reject করবে (শুধু নিজের সার্ভিসের)
 // ভেন্ডর বুকিং রিকোয়েস্ট accept বা reject করবে (শুধু নিজের সার্ভিসের, শুধু pending)
 app.patch('/bookings/:id', verifyToken, verifyVendor, async (req, res) => {
   try {
@@ -525,64 +580,64 @@ app.patch('/bookings/:id', verifyToken, verifyVendor, async (req, res) => {
   }
 })
 
-// Stripe পেমেন্ট যাচাই করে transaction সেভ করা: শুধু ভেন্ডর
-app.post('/payments/checkout-verify', verifyToken, verifyVendor, async (req, res) => {
+// কাস্টমার নিজের pending বুকিং cancel করতে পারবে
+app.patch('/bookings/:id/cancel', verifyToken, verifyCustomer, async (req, res) => {
   try {
-    const { sessionId } = req.body
-
-    if (!sessionId) {
-      return res.status(400).send({ message: 'sessionId is required' })
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).send({ message: 'Invalid booking' });
     }
 
-    const session = await stripe.checkout.sessions.retrieve(sessionId)
+    const booking = await bookings.findOne({ _id: new ObjectId(req.params.id) });
 
-    if (session.payment_status !== 'paid') {
-      return res.status(400).send({ message: 'Payment not completed' })
+    if (!booking) {
+      return res.status(404).send({ message: 'Booking not found' });
+    }
+    // অন্য কাস্টমারের বুকিং cancel করা যাবে না
+    if (booking.customerEmail !== req.user.email) {
+      return res.status(403).send({ message: 'You can only cancel your own booking requests' });
+    }
+    // শুধু pending রিকোয়েস্ট cancel করা যাবে
+    if (booking.status !== 'pending') {
+      return res.status(409).send({ message: 'Only pending requests can be cancelled' });
     }
 
-    // এই পেমেন্ট যে ভেন্ডর করেছে, সেই ভেন্ডরই এখন লগইন করা কি না
-    if (session.metadata?.vendorId !== String(req.user._id)) {
-      return res.status(403).send({ message: 'This payment does not belong to you' })
+    const result = await bookings.updateOne(
+      { _id: booking._id, status: 'pending' },
+      { $set: { status: 'cancelled' } },
+    );
+    if (result.matchedCount === 0) {
+      return res.status(409).send({ message: 'Only pending requests can be cancelled' });
     }
 
-    // একই সেশন দুইবার সেভ হবে না (সাকসেস পেজ রিফ্রেশ করলেও)
-    const exists = await transactionsCollection.findOne({ stripeSessionId: sessionId })
-    if (exists) {
-      return res.send({ success: true, message: 'Already saved' })
-    }
-
-    const transaction = {
-      vendorId: session.metadata.vendorId,
-      plan: 'premium',
-      amount: session.amount_total / 100,
-      currency: session.currency,
-      stripeSessionId: session.id,
-      stripeSubscriptionId: session.subscription || null,
-      status: 'paid',
-      createdAt: new Date(),
-    }
-
-    await transactionsCollection.insertOne(transaction)
-
-    res.send({ success: true })
+    res.send(result);
   } catch (error) {
-    res.status(500).send({ message: error.message })
+    res.status(500).send({ message: 'Could not cancel booking' });
   }
 })
 
 
-// ভেন্ডরের বর্তমান প্ল্যান: নিজেরটা বা অ্যাডমিন দেখতে পারবে
+
+// payments related apis
+
+// ভেন্ডরের বর্তমান প্ল্যান: নিজেরটা বা অ্যাডমিন দেখতে পারবে, মেয়াদ শেষ হলে free
 app.get('/vendors/:id/plan', verifyToken, async (req, res) => {
   try {
     if (req.params.id !== String(req.user._id) && req.user.role !== 'admin') {
       return res.status(403).send({ message: 'Forbidden' })
     }
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).send({ message: 'Invalid vendor' })
+    }
 
-    const paid = await transactionsCollection.findOne({
-      vendorId: req.params.id,
-      status: 'paid',
+    const vendor = await users.findOne({ _id: new ObjectId(req.params.id) })
+    if (!vendor) {
+      return res.status(404).send({ message: 'Vendor not found' })
+    }
+
+    res.send({
+      plan: isPremiumActive(vendor) ? 'premium' : 'free',
+      expiresAt: vendor.subscriptionExpiresAt ?? null,
     })
-    res.send({ plan: paid ? 'premium' : 'free' })
   } catch (error) {
     res.status(500).send({ message: 'Could not load plan' })
   }
